@@ -1,0 +1,29 @@
+brain_node:
+  ros__parameters:
+    llm_interval_sec: 7.0
+    offboard_rate_hz: 10.0
+    llm_provider: "ollama"                 # "ollama" or "openai_compatible"
+    llm_base_url: "http://localhost:11434" # provider base URL, no /chat/completions suffix
+    llm_model: "qwen2.5:7b"                # or qwen2.5:32b, llama3.2, gpt-4o-mini, ...
+    llm_api_key_env: "OPENAI_API_KEY"      # env var holding the bearer token
+    llm_timeout_sec: 30.0
+    # Legacy aliases, used only when llm_base_url / llm_model are empty:
+    # ollama_url: "http://localhost:11434"
+    # ollama_model: "qwen2.5:7b"
+    detection_confirm_frames: 3            # consecutive YOLO frames before target lock
+    auto_replan_on_detection: false        # LLM replan on unrelated class changes
+    low_battery_rtl_pct: 0.20              # auto-RTL below this battery fraction
+    safety_min_alt_m: 5.0                  # minimum altitude above home
+    safety_max_alt_m: 120.0                # maximum altitude above home
+    safety_max_speed_mps: 10.0             # maximum horizontal speed
+    safety_max_geofence_radius_m: 250.0    # maximum distance from home (NED origin)
+    mission_check_interval_sec: 0.5        # mission step completion polling period
+    mission_arrival_radius_m: 1.5          # arrival radius for position/arm steps
+    mission_orbit_duration_sec: 60.0       # default timed-orbit duration
+
+yolo_detector:
+  ros__parameters:
+    model_path: "yolov8n.pt"
+    confidence_threshold: 0.5
+    camera_topic: "/camera"
+    skip_frames: 2
