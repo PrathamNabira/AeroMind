@@ -2,7 +2,7 @@
 
 **Natural-language mission control for PX4 drones.**
 
-AeroMind is an autonomous PX4 drone control system that translates natural-language operator instructions into deterministic, multi-step flight missions using Large Language Models (Ollama or OpenAI-compatible APIs) and real-time YOLOv8 perception. A built-in `SafetyGuard` and sequential `MissionQueue` sit between the LLM and the flight controller so the vehicle only ever receives checked, translated commands.
+AeroMind is an autonomous PX4 drone control system that translates natural-language operator instructions into deterministic, multi-step flight missions using Large Language Models (Ollama or OpenAI-compatible APIs) and real-time YOLOv8 perception. A built-in `SafetyGuard` and sequential `MissionQueue` sit between the LLM and the flight controller, while a pure-Python 10 Hz kinematics simulator and Flask Web Ground Control Station (GCS) let you test and demo the full pipeline on any PC without ROS2 or Gazebo.
 
 ---
 
@@ -12,6 +12,7 @@ AeroMind is an autonomous PX4 drone control system that translates natural-langu
 - **Deterministic `SafetyGuard`** — Intercepts every LLM command and queued mission step before execution to enforce NED altitude bounds (`5–120 m`), horizontal speed clamping (`0.5–10 m/s`), origin-centered geofence limits (`250 m` radius, rejecting violations to `hold`), and latched low-battery auto-RTL (`< 20%`).
 - **Multi-provider `LLMClient` with validation & retry** — Supports local Ollama servers (`/api/chat`) and OpenAI-compatible endpoints (`/chat/completions` such as OpenAI, DeepSeek, or OpenRouter), stripping Markdown fences, validating schemas, retrying invalid JSON once with the error message, and falling back safely to `hold`.
 - **Sequential `MissionQueue`** — Executes compound natural-language missions (`{"thought": "...", "steps": [...]}`) step-by-step using 3D arrival radius, square-survey completion, timed orbit duration, or consecutive-frame YOLO target confirmation.
+- **Zero-Gazebo 3D kinematics simulator & Web GCS (`http://localhost:8080`)** — Pure-Python 10 Hz simulator modeling NED kinematics, battery drain, and the `worlds/aeromind_demo.sdf` scene (`person` near `(20, 0)` and `car` near `(0, 25)`), paired with a dark-mode HTML5 Canvas tactical map, live telemetry cards, **HOLD / RTL / LAND** emergency buttons, and JSONL black-box flight logging (`logs/flight_<timestamp>.jsonl`).
 - **Full ROS2 Jazzy + PX4 SITL + Gazebo + YOLOv8 pipeline** — Bridges Gazebo Harmonic camera frames (`ros_gz_bridge`), runs Ultralytics YOLOv8 object detection (`yolo_detector`), and streams PX4 uORB commands over uXRCE-DDS (`brain_node`).
 
 ---
@@ -22,15 +23,18 @@ AeroMind is an autonomous PX4 drone control system that translates natural-langu
 
 ```mermaid
 flowchart TD
-    OP["Operator"] -->|Natural-language mission| INPUT["brain_node"]
-    INPUT --> LLM["LLMClient (Ollama / OpenAI-compatible)"]
-    YOLO["YOLOv8 (/yolo/detections)"] --> LLM
+    OP["Operator / Web GCS (http://localhost:8080)"] -->|Natural-language mission| INPUT["Command Entry (brain_node / SimEngine)"]
+    INPUT --> LLM["LLMClient (Ollama / OpenAI-compatible / Mock)"]
+    YOLO["YOLOv8 / Mock Vision (/yolo/detections)"] --> LLM
     YOLO -->|Target lock confirmation| EXEC
     LLM -->|Single action or steps envelope| GUARD["SafetyGuard (Altitude, Speed, Geofence)"]
     GUARD -->|Sanitized commands| QUEUE["MissionQueue (Sequential Step Execution)"]
     QUEUE --> EXEC["Flight Execution (10 Hz OFFBOARD)"]
-    EXEC -->|CommandTranslator| PX4["uXRCE-DDS -> PX4 SITL / Gazebo"]
+    EXEC -->|Option A: Zero-Gazebo Sim| SIM["SimEngine 3D Kinematics + JSONL Flight Log"]
+    EXEC -->|Option B: ROS2 + PX4| PX4["CommandTranslator -> uXRCE-DDS -> PX4 SITL / Gazebo"]
+    SIM -->|Telemetry & world detections| INPUT
     PX4 -->|/fmu/out/* telemetry| INPUT
+    SIM -->|/api/state polling| OP
 ```
 
 ### Repository Layout
@@ -38,13 +42,17 @@ flowchart TD
 ```text
 .
 ├── README.md                                  # Project documentation
+├── requirements-sim.txt                       # Lightweight Web GCS dependency (flask)
 ├── setup_workspace.sh                         # Ubuntu 24.04 / ROS2 Jazzy / px4_msgs setup script
+├── scripts/
+│   └── run_sim_gcs.py                         # Flask Web GCS server & 10 Hz simulator runner
 ├── worlds/
 │   └── aeromind_demo.sdf                      # Gazebo Harmonic world (walking person + car)
 ├── tests/
 │   ├── conftest.py                            # ROS-free px4_msgs stub & test path setup
 │   ├── test_llm_and_queue.py                  # LLMClient & MissionQueue unit tests
-│   └── test_safety_and_translator.py          # SafetyGuard & CommandTranslator unit tests
+│   ├── test_safety_and_translator.py          # SafetyGuard & CommandTranslator unit tests
+│   └── test_sim_engine.py                     # SimEngine & Flask Web GCS smoke tests
 └── src/
     └── aeromind/
         ├── package.xml                        # ament_python ROS2 manifest
@@ -63,12 +71,75 @@ flowchart TD
             ├── llm_client.py                  # Ollama / OpenAI-compatible client & validator
             ├── mission_queue.py               # Ordered multi-step mission state machine
             ├── safety_guard.py                # Deterministic altitude, speed & geofence checks
+            ├── sim_engine.py                  # Pure-Python 10 Hz simulator & JSONL logger
             └── yolo_detector.py               # ROS2 YOLOv8 camera detector node
 ```
 
 ---
 
-## Quickstart — Full PX4 SITL + Gazebo + ROS2 Jazzy
+## Quickstart — Option A: Lightweight Simulator & Web GCS (No ROS2/Gazebo Needed)
+
+Run the entire autonomous planning, safety, detection, and flight-control loop on any Linux/macOS/Windows machine with Python 3.
+
+### 1. Install the Web GCS dependency
+
+```bash
+pip install -r requirements-sim.txt
+```
+
+*(On PEP 668 systems such as Arch or Ubuntu 24.04 outside a virtualenv, use a virtual environment or `pip install --user --break-system-packages -r requirements-sim.txt`.)*
+
+### 2. Run in Mock LLM mode (no API key required)
+
+By default, when no API key or Ollama URL is configured, `SimEngine` runs in `"mock"` mode using a rule-based planner routed through the real `LLMClient`, `SafetyGuard`, and `MissionQueue`:
+
+```bash
+python3 scripts/run_sim_gcs.py
+```
+
+Or explicitly force mock mode or a custom port:
+
+```bash
+python3 scripts/run_sim_gcs.py --provider mock --port 8080
+```
+
+### 3. Run with a real LLM (OpenAI-compatible or Ollama)
+
+`scripts/run_sim_gcs.py` reads configuration from CLI flags or environment variables via `resolve_llm_config()` in `src/aeromind/aeromind/sim_engine.py`:
+
+**OpenAI-compatible API (OpenAI, DeepSeek, OpenRouter, etc.):**
+
+```bash
+export LLM_PROVIDER="openai_compatible"
+export OPENAI_API_KEY="replace-me"
+export LLM_BASE_URL="https://api.openai.com/v1"   # or e.g. https://api.deepseek.com/v1
+export LLM_MODEL="gpt-4o-mini"                    # defaults to gpt-4o-mini
+python3 scripts/run_sim_gcs.py
+```
+
+*(If `LLM_PROVIDER` is omitted and `OPENAI_API_KEY` is exported, the simulator automatically selects `openai_compatible`.)*
+
+**Local Ollama server:**
+
+```bash
+export LLM_PROVIDER="ollama"
+export OLLAMA_URL="http://localhost:11434"        # or LLM_BASE_URL
+export OLLAMA_MODEL="qwen2.5:7b"                  # or LLM_MODEL (defaults to qwen2.5:7b)
+python3 scripts/run_sim_gcs.py
+```
+
+### 4. Open the Web GCS Dashboard
+
+Open **[http://localhost:8080](http://localhost:8080)** in your browser:
+
+- **Tactical NED Map:** Live drone position, heading arrow, `25 m` / `±45°` camera FOV cone, flight trail, home `(0, 0)` marker, `250 m` geofence circle, active waypoints/orbits/squares, and simulated `person` `(20, 0)` & `car` `(0, 25)` targets.
+- **Telemetry Cards:** Altitude (AGL), Ground Speed & Heading, Battery %, Armed/Mode badge (`IDLE`, `OFFBOARD`, `ORBIT`, `SQUARE`, `LANDING`, `RTL`), and Active Queue Step.
+- **Mission Bar & Presets:** Natural-language prompt input plus one-click presets (`Take off 20m & 30m square`, `Search for person`, `Test geofence block`, `RTL`).
+- **Live Log & Emergency Bar:** Real-time LLM `"thought"` reasoning, `SafetyGuard` warnings, status transitions, and instant **HOLD**, **RTL**, and **LAND** buttons. Every run also writes a structured black-box log to `logs/flight_<timestamp>.jsonl`.
+
+---
+
+## Quickstart — Option B: Full PX4 SITL + Gazebo + ROS2 Jazzy
 
 ### Prerequisites
 
@@ -176,13 +247,13 @@ The LLM outputs either a single JSON action or a multi-step mission envelope (`{
 
 ## Running Tests
 
-The core modules are pure Python and run without ROS2, PX4, Gazebo, YOLO weights, or network access (`tests/conftest.py` provides a lightweight `px4_msgs` stub):
+The core modules and simulator are pure Python and run without ROS2, PX4, Gazebo, YOLO weights, or network access (`tests/conftest.py` provides a lightweight `px4_msgs` stub):
 
 ```bash
 pytest -v
 ```
 
-The tests cover the LLM client, mission queue, safety guard, and command translator.
+The tests cover the LLM client, mission queue, safety guard, command translator, simulator, and Flask GCS endpoints.
 
 ---
 
